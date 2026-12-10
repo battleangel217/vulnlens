@@ -24,7 +24,7 @@ import { analyzeCandidates, type AnalysisResult } from '../src/lm/analyzer';
 import { buildCandidates } from '../src/lm/candidates';
 import { OllamaProvider } from '../src/lm/ollama';
 import { OpenAiCompatibleProvider } from '../src/lm/openai';
-import { describeError } from '../src/lm/types';
+import { describeError, ProviderError } from '../src/lm/types';
 import type { LlmProvider } from '../src/lm/types';
 import type { LlmVerdict } from '../src/lm/verdict';
 import { chunkPython } from '../src/scan/chunker';
@@ -101,7 +101,46 @@ interface ModeReport {
  * Providers
  * ------------------------------------------------------------------ */
 
-type ModeName = 'rules' | 'ollama' | 'deep' | 'byok';
+type ModeName = 'rules' | 'ollama' | 'deep' | 'byok' | 'byok-deep';
+
+
+/**
+ * Free-tier endpoints rate-limit hard. EVAL_MIN_INTERVAL_MS spaces requests
+ * out, and 429/503 responses are retried with backoff (EVAL_RETRIES times),
+ * so a quota error is not silently scored as "the AI said nothing".
+ */
+const MIN_INTERVAL_MS = Number(process.env.EVAL_MIN_INTERVAL_MS ?? 0);
+const RETRIES = Number(process.env.EVAL_RETRIES ?? 0);
+const CONCURRENCY = Number(process.env.EVAL_CONCURRENCY ?? 2);
+let nextSlot = 0;
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function paced(provider: LlmProvider): LlmProvider {
+  if (MIN_INTERVAL_MS <= 0 && RETRIES <= 0) return provider;
+  return {
+    id: provider.id,
+    label: provider.label,
+    model: provider.model,
+    status: () => provider.status(),
+    async analyze(request, signal) {
+      for (let attempt = 0; ; attempt += 1) {
+        const now = Date.now();
+        const wait = Math.max(0, nextSlot - now);
+        nextSlot = Math.max(now, nextSlot) + MIN_INTERVAL_MS;
+        if (wait > 0) await sleep(wait);
+        try {
+          return await provider.analyze(request, signal);
+        } catch (error) {
+          const retryable =
+            error instanceof ProviderError && (error.kind === 'rate-limit' || error.status === 503 || error.status === 429);
+          if (!retryable || attempt >= RETRIES) throw error;
+          process.stderr.write(`\n  retry ${attempt + 1} ${request.functionName}: ${describeError(error)}\n`);
+          await sleep(Math.min(60_000, 5_000 * 2 ** attempt));
+        }
+      }
+    },
+  };
+}
 
 function makeProvider(mode: ModeName): LlmProvider | null {
   if (mode === 'ollama' || mode === 'deep') {
@@ -111,14 +150,14 @@ function makeProvider(mode: ModeName): LlmProvider | null {
     });
   }
 
-  if (mode === 'byok') {
+  if (mode === 'byok' || mode === 'byok-deep') {
     const apiKey = process.env.OPENAI_API_KEY;
     if (!apiKey) return null;
-    return new OpenAiCompatibleProvider({
+    return paced(new OpenAiCompatibleProvider({
       baseUrl: process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1',
       model: process.env.OPENAI_MODEL ?? 'gpt-4o-mini',
       apiKey,
-    });
+    }));
   }
 
   return null;
@@ -182,7 +221,7 @@ async function runMode(
 
   if (mode !== 'rules') {
     if (!provider) {
-      report.skipped = mode === 'byok' ? 'OPENAI_API_KEY is not set' : 'no provider';
+      report.skipped = mode === 'byok' || mode === 'byok-deep' ? 'OPENAI_API_KEY is not set' : 'no provider';
       return report;
     }
     const status = await provider.status();
@@ -211,15 +250,15 @@ async function runMode(
       const candidates = buildCandidates({
         chunks,
         hits,
-        deep: mode === 'deep',
+        deep: mode === 'deep' || mode === 'byok-deep',
         max: 40,
       });
       requests = candidates.length;
 
       const failures: string[] = [];
       analyses = await analyzeCandidates(candidates, provider, {
-        concurrency: 2,
-        timeoutMs: 120_000,
+        concurrency: CONCURRENCY,
+        timeoutMs: MIN_INTERVAL_MS > 0 || RETRIES > 0 ? 900_000 : 120_000,
         cache,
         onError: (candidate, failure) => {
           failures.push(`${candidate.request.functionName}: ${describeError(failure)}`);
@@ -423,18 +462,20 @@ async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2), labels);
   const reports: ModeReport[] = [];
 
+  let markdown = '';
   for (const mode of options.modes) {
     reports.push(await runMode(mode, labels, options));
+
+    // Write after every mode, so a slow or interrupted later mode does not
+    // throw away the results of the modes that already finished.
+    markdown = buildMarkdown(reports, labels, options);
+    mkdirSync(options.outDir, { recursive: true });
+    // Store a repo-relative path: absolute paths make the committed artifact
+    // depend on the machine that produced it.
+    const recorded = { ...options, outDir: relative(process.cwd(), options.outDir) || '.' };
+    writeFileSync(join(options.outDir, 'results.json'), `${JSON.stringify({ options: recorded, reports }, null, 2)}\n`);
+    writeFileSync(join(process.cwd(), 'eval', 'RESULTS.md'), markdown);
   }
-
-  const markdown = buildMarkdown(reports, labels, options);
-
-  mkdirSync(options.outDir, { recursive: true });
-  // Store a repo-relative path: absolute paths make the committed artifact
-  // depend on the machine that produced it.
-  const recorded = { ...options, outDir: relative(process.cwd(), options.outDir) || '.' };
-  writeFileSync(join(options.outDir, 'results.json'), `${JSON.stringify({ options: recorded, reports }, null, 2)}\n`);
-  writeFileSync(join(process.cwd(), 'eval', 'RESULTS.md'), markdown);
 
   process.stdout.write(markdown);
   process.stderr.write(`\nWrote eval/RESULTS.md and ${join(options.outDir, 'results.json')}\n`);

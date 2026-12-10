@@ -337,7 +337,7 @@ eval/
   run_model_eval.ts        ONNX triage: file precision/recall + issue coverage
   score.ts                 TP/FP/FN matching and precision/recall
   model_score.ts           threshold sweep for the local model
-  RESULTS.md               committed output of the last rules run
+  RESULTS.md               committed output of the last eval run
 ```
 
 Everything under `scan/`, `lm/verdict.ts`, `lm/prompt.ts`, `lm/analyzer.ts`,
@@ -348,14 +348,28 @@ providers that need VS Code (`copilot.ts`, `index.ts`), the UI layer, and
 
 ## Evaluation
 
-Rules are measured, not assumed. `eval/` contains a 50-file Python corpus with
-line-level CWE labels: 20 straightforward vulnerable files, 20 clean files, and
+Rules are measured, not assumed. `eval/` contains a 51-file Python corpus with
+line-level CWE labels: 21 straightforward vulnerable files, 20 clean files, and
 10 hand-written adversarial files that probe known blind spots (multiline
 expressions, interprocedural flow, aliased imports, encoded secrets).
 
 ```bash
 npm run eval      # rules only, offline
 npm run eval:ai   # rules, rules+ollama, rules+deep scan (needs Ollama)
+```
+
+Any OpenAI-compatible endpoint can be measured with the `byok` (verify) and
+`byok-deep` (deep scan) modes. Free tiers rate-limit hard, so the evaluator can
+space requests out and retry `429`/`503` responses instead of silently scoring a
+failed request as "the AI found nothing":
+
+```bash
+npm run compile && node eval/extract-labels.mjs
+OPENAI_API_KEY=... \
+OPENAI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai \
+OPENAI_MODEL=gemini-3.5-flash-lite \
+EVAL_MIN_INTERVAL_MS=4000 EVAL_RETRIES=4 EVAL_CONCURRENCY=1 \
+node dist/eval.js --modes rules,byok,byok-deep
 ```
 
 The evaluator runs the production pipeline end to end — `scanPython` →
@@ -394,7 +408,7 @@ In-domain (C/C++, 24,647 test rows):
 | Recall @ 0.5 | 0.0% |
 | Recall @ FPR 1% / 5% / 10% | 4.2% / 19.8% / 40.5% |
 
-On the 50-file Python corpus the model is effectively flat: every chunk scored
+On the original 50-file Python corpus the model is effectively flat: every chunk scored
 between 0.00526 and 0.01534. At the best threshold (0.00537) it flags 22/28
 vulnerable files and 13/22 clean files, and covers 7/29 labelled issues. At a
 threshold high enough to avoid false positives it catches 2 of 28 files.
@@ -404,17 +418,36 @@ CodeBERT does not transfer to Python.** Keep `vulnLens.localModel.enabled` off
 unless you train on Python data. The rule engine and the AI verifier are the
 parts that work.
 
-### Current results (rules only)
+### Current results
 
-| TP | FP | FN | Precision | Recall | F1 |
-|---|---|---|---|---|---|
-| 22 | 2 | 7 | 91.7% | 75.9% | 83.0% |
+Measured on 2026-12-10 with `gemini-3.5-flash-lite` (Gemini's free tier) as
+the AI backend. One run per mode, temperature 0, no failed requests.
+
+| Mode | TP | FP | FN | Precision | Recall | F1 | Requests |
+|---|---|---|---|---|---|---|---|
+| Rules only | 22 | 2 | 8 | 91.7% | 73.3% | 81.5% | 0 |
+| Rules + AI verify | 22 | 0 | 8 | 100.0% | 73.3% | 84.6% | 23 |
+| Rules + AI deep scan | 28 | 4 | 2 | 87.5% | 93.3% | 90.3% | 77 |
+
+- **Verify** dismissed both rule false positives (`h09`, `h10`) and no real
+  finding. It cannot raise recall: it only sees functions a rule flagged.
+- **Deep scan** also reviews functions no rule flagged. It found 6 of the 8
+  issues the rules miss. The two it is scored as missing (`h01`, `h02`) it did
+  find, but it pointed at the line where the tainted value is built rather
+  than the labelled sink, more than 2 lines away, so each counts as one miss
+  and one false positive. It also flagged the call site in `h05` (arguably
+  correct) and a placeholder `"your-api-key-here"` in `c14` (a real false
+  positive).
+- 30 labelled issues and one run of a small model: one finding moves recall by
+  about 3 points. Treat these as indicative, not as a benchmark.
+
+Rules only, per CWE:
 
 | CWE | TP | FP | FN |
 |---|---|---|---|
 | CWE-89 SQL injection | 4 | 0 | 2 |
 | CWE-78 Command injection | 4 | 0 | 0 |
-| CWE-22 Path traversal | 3 | 1 | 2 |
+| CWE-22 Path traversal | 3 | 1 | 3 |
 | CWE-502 Deserialization | 3 | 0 | 0 |
 | CWE-798 Hardcoded secret | 5 | 0 | 2 |
 | CWE-327 Weak crypto | 3 | 1 | 1 |
@@ -439,12 +472,13 @@ Known misses, all by design of the current single-file, single-line analyzer:
 - a base64-encoded credential (`h06`)
 - DES imported under a different name (`h07`)
 - `Path` imported as `P` (`h08`)
+- `realpath()` with no check that the result stays inside the upload root
+  (`v21`). This file was labelled clean until the AI deep scan flagged it;
+  `c09` is now the corrected version with a `commonpath` check.
 
-Full output, including per-file predictions, is committed in
-[`eval/RESULTS.md`](eval/RESULTS.md) and `eval/results/results.json`. AI modes
-are written but not measured here: Ollama is not installed on the machine that
-produced these numbers, and no API key was used. Running `npm run eval:ai` on a
-machine with Ollama produces the rules+AI and deep-scan rows.
+Full output, including per-file predictions and every AI dismissal, is
+committed in [`eval/RESULTS.md`](eval/RESULTS.md) and
+`eval/results/results.json`.
 
 ## Tests
 
