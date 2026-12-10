@@ -43,7 +43,7 @@
       "issues": []
     },
     {
-      "file": "c09_path_realpath.py",
+      "file": "c09_path_realpath_checked.py",
       "category": "clean",
       "issues": []
     },
@@ -393,6 +393,16 @@
         {
           "line": 5,
           "cwe": "CWE-327"
+        }
+      ]
+    },
+    {
+      "file": "v21_path_realpath_no_prefix.py",
+      "category": "vulnerable",
+      "issues": [
+        {
+          "line": 6,
+          "cwe": "CWE-22"
         }
       ]
     }
